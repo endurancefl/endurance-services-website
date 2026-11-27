@@ -49,7 +49,10 @@
   .street { font-family: "Oswald", "Arial Narrow", sans-serif; font-weight: 500; text-transform: uppercase; letter-spacing: .04em; line-height: 1.25; white-space: nowrap; font-size: 16px; }
   .appt { font-family: "Inter", system-ui, sans-serif; font-weight: 500; text-transform: uppercase; letter-spacing: .18em; opacity: .75; font-size: 9px; }
   canvas:focus { outline: none; }
-  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; -webkit-tap-highlight-color: transparent; cursor: crosshair; }
+  /* keyboard users see a ring around the iceberg when it is selected (mouse and finger users never do) */
+  #ring { display: none; position: fixed; border: 3px solid var(--berg); border-radius: 14px; pointer-events: none; }
+  #c:focus-visible + #ring { display: block; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: manipulation; -webkit-tap-highlight-color: transparent; cursor: crosshair; }
 
   /* there for search engines and screen readers; never shown */
   .visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
@@ -57,13 +60,16 @@
     </style>
 </head>
 <body>
+<main>
     <h1 class="visually-hidden">Endurance Services</h1>
 <div class="address" id="address" aria-label="1209 Edgewater Drive, STE 105, Orlando, FL 32804. By appointment only.">
   <div class="street" id="street">1209 Edgewater Drive, STE 105<br>Orlando, FL 32804</div>
   <div class="appt" id="appt">By Appointment Only</div>
 </div>
 <canvas id="c" tabindex="0" role="img" aria-label="Endurance Services iceberg. Tap to blast pieces off it."></canvas>
+<div id="ring"></div>
     <noscript><img src="images/iceberg-icon.png" alt="Endurance Services"></noscript>
+</main>
     <script>
 (() => {
   const GREEN = '#274637';
@@ -102,6 +108,8 @@
     const size = Math.min(W * 0.6, H * 0.6, 480);
     scale = size / 900; ox = (W - size) / 2; oy = (H - size) / 2; R = CELL * scale * 0.5;
     fitAddress(size);
+    const ring = document.getElementById('ring').style, pad = 14;
+    ring.left = (ox - pad) + 'px'; ring.top = (oy - pad) + 'px'; ring.width = ring.height = (size + pad * 2) + 'px';
     paintLayer();
   }
   // The address is hidden behind the iceberg until holes are shot through it.
@@ -127,6 +135,10 @@
 
   // ---------- flying pieces ----------
   const pieces = [];
+  // with reduce motion on, blasted pieces fade out where they are instead of flying, and a rebuild fades the iceberg back in
+  const fades = [], FADE = 250;
+  let fadeIn0 = 0;
+  function fadeOut(c) { fades.push({ cell: c, x: ox + (c.x + CELL / 2) * scale, y: oy + (c.y + CELL / 2) * scale, a: 0, t0: performance.now() }); }
   const G = 0.45;
   function blast(tx, ty) {
     const lx = (tx - ox) / scale, ly = (ty - oy) / scale;
@@ -141,6 +153,7 @@
       if (d > reach * (0.7 + Math.random() * 0.45)) continue;
       c.gone = c.open = true; hit++;
       if (!c.ink) continue;
+      if (reduce) { fadeOut(c); continue; }
       const f = 1 - Math.min(1, d / reach), dx = cx - lx, dy = cy - ly, dd = Math.hypot(dx, dy) || 1;
       const spread = (Math.random() - 0.5) * 1.1, kick = 0.6 + Math.random() * 0.8;
       const ux = Math.cos(spread) * dx / dd - Math.sin(spread) * dy / dd, uy = Math.sin(spread) * dx / dd + Math.cos(spread) * dy / dd;
@@ -155,7 +168,8 @@
       for (const c of cells) {
         if (c.gone) continue;
         c.gone = c.open = true;
-        if (c.ink) pieces.push({ cell: c, x: ox + (c.x + CELL / 2) * scale, y: oy + (c.y + CELL / 2) * scale, a: 0,
+        if (c.ink && reduce) fadeOut(c);
+        else if (c.ink) pieces.push({ cell: c, x: ox + (c.x + CELL / 2) * scale, y: oy + (c.y + CELL / 2) * scale, a: 0,
           vx: (Math.random() - 0.5) * 2, vy: -Math.random() * 2, va: (Math.random() - 0.5) * 0.3 });
       }
       paintLayer();
@@ -283,6 +297,11 @@
   let rebuilding = false, rebuildT0 = 0, cleared = false, clearT0 = 0, backing = 1;
   function rebuild() {
     if (rebuilding || !cleared) return;
+    if (reduce) {
+      for (const c of cells) { c.gone = c.open = false; c.coverT0 = undefined; }
+      pieces.length = 0; fades.length = 0; paintLayer();
+      cleared = false; backing = 0; fadeIn0 = performance.now(); wake(); return;
+    }
     // the layer is empty by now (see the clear fade), so turning it back on shows nothing until pieces land
     cleared = false; backing = 1;
     rebuilding = true; rebuildT0 = performance.now();
@@ -346,10 +365,16 @@
       // once faded, empty the layer for good so nothing can reappear when it is switched back on
       if (backing === 0) { for (const c of cells) c.gone = c.open = true; paintLayer(); }
     }
+    if (fadeIn0) { backing = Math.min(1, (now - fadeIn0) / 300); if (backing === 1) fadeIn0 = 0; }
     if (rebuilding) drawCovering(now - rebuildT0);
     ctx.save(); ctx.globalAlpha = backing; ctx.setTransform(1, 0, 0, 1, sx * dpr, sy * dpr); ctx.drawImage(layer, 0, 0); ctx.restore();
     for (const p of pieces) if (!p.landed) drawPiece(p);
-    if (!rebuilding && awake === 0 && shake <= 0 && !(cleared && backing > 0)) { running = false; return; }
+    for (let i = fades.length - 1; i >= 0; i--) {
+      const a = 1 - (now - fades[i].t0) / FADE;
+      if (a <= 0) { fades.splice(i, 1); continue; }
+      ctx.save(); ctx.globalAlpha = Math.min(1, a); drawPiece(fades[i]); ctx.restore();
+    }
+    if (!rebuilding && awake === 0 && shake <= 0 && !(cleared && backing > 0) && !fades.length && !fadeIn0) { running = false; return; }
     requestAnimationFrame(frame);
   }
 
